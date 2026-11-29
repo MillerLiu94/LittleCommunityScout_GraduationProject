@@ -375,19 +375,16 @@ curl -k https://cachyos-x8664.tail3babf5.ts.net/api/runtime-config.js
 
 社區小尖兵 AI 聊天。就是 `main.py` 的那個 LangGraph Agent，搬到網頁上。同一個 `thread_id` 的多輪問題會串接對話記憶（存在伺服器程序中）。
 
-架構是 **Supervisor 多智能體**（`app/agent/graph.py`）：`supervisor` 節點不動手查資料，只決定要喚醒哪位專家；專家做完回報，`supervisor` 再決定下一步，全部完成才 `FINISH` 結束。
+架構是 **單一 ReAct Agent**（`app/agent/graph.py`），預設關閉推理思考模式（`OLLAMA_REASONING=false`），由同一個助理依問題直接回覆或按需呼叫工具：
 
-| 節點 | 工具 | 負責 |
-|------|------|------|
-| `supervisor` | 無 | 只做路由，輸出 `plan`（本輪需要哪些專家）與 `next`（下一位） |
-| `DB_Expert` | `query_community_database` | 以唯讀連線查 `cases` / `categories`（沒有 `users` 權限） |
-| `Researcher` | `tavily_tool` | Tavily 聯網搜尋外部即時資訊 |
+| 工具 | 負責 |
+|------|------|
+| `query_community_database` | 以唯讀連線查 `cases` / `categories`（沒有 `users` 權限） |
+| `tavily_search` | Tavily 聯網搜尋外部即時資訊 |
 
-> `DB_Expert` 與 `build_vision_agent()` 的資料庫工具使用 `READONLY_DATABASE_URL`（`readonly_user`），並在連線層強制 `default_transaction_read_only=on`、`statement_timeout`；未設定 `READONLY_DATABASE_URL` 時工具會停用，不會回退到可寫入的 `DATABASE_URL`。
+> 資料庫工具使用 `READONLY_DATABASE_URL`（`readonly_user`），並在連線層強制 `default_transaction_read_only=on`、`statement_timeout`；未設定 `READONLY_DATABASE_URL` 時工具會停用，不會回退到可寫入的 `DATABASE_URL`。
 
-路由規則：派工清單由程式端排隊（`plan` 內還沒回報的專家依序執行），單輪最多派 4 次防迴圈；一輪最多回報 2 位專家。
-回覆內容是本輪所有專家回報的合併（多位專家以 `---` 分隔）。
-`/api/ai-analyze` 的照片辨識走另一條路徑 `build_vision_agent()`（單一 react agent，會看到圖片），不經過 supervisor。
+`/api/ai-analyze` 的照片辨識直接呼叫多模態 LLM（關閉思考模式並先將圖片縮至長邊 1024px 內），不經過 ReAct 工具迴圈。
 
 - **網頁對應**：右下角浮動「AI」按鈕 → `sendChat()`
 - **後端**：`app/server.py`（網頁聊天實際走的是 `POST /api/chat/stream`，見第 7 節）

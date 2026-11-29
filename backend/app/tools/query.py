@@ -7,8 +7,8 @@ from app.tools.sql_guard import SQLValidationError, validate_readonly_sql
 
 logger = logging.getLogger(__name__)
 
-_MAX_ROWS = 50
-_MAX_TEXT_LEN = 12000
+_MAX_ROWS = 15
+_MAX_TEXT_LEN = 3000
 
 
 def _limited_sql(sql_query: str) -> str:

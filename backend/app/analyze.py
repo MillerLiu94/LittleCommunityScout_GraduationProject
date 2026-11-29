@@ -1,12 +1,18 @@
+import base64
+from io import BytesIO
 import json
 import re
-import uuid
 
+from langchain_core.messages import HumanMessage
+from PIL import Image, ImageOps
 from sqlalchemy import text
 
-from app.agent.graph import build_vision_agent
+from app.agent.graph import build_llm
 from app.db import engine
 from app.image_location import extract_image_location
+
+_MAX_IMAGE_SIDE = 1024
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
 def list_categories() -> list[dict]:
@@ -21,7 +27,8 @@ def list_categories() -> list[dict]:
 
 
 def _extract_json(text_content: str) -> dict | None:
-    match = re.search(r"\{.*\}", text_content, re.DOTALL)
+    cleaned = _THINK_RE.sub("", text_content or "").strip()
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
     if not match:
         return None
     try:
@@ -30,8 +37,29 @@ def _extract_json(text_content: str) -> dict | None:
         return None
 
 
+def _prepare_image_data_url(image: str) -> str:
+    """縮小過大照片並轉成 JPEG data URL，減少 Vision 模型處理時間。"""
+    raw_b64 = image.split(",", 1)[1] if image.startswith("data:") and "," in image else image
+    fallback = image if image.startswith("data:") else f"data:image/png;base64,{image}"
+    try:
+        raw_bytes = base64.b64decode(raw_b64)
+        with Image.open(BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if max(img.size) > _MAX_IMAGE_SIDE:
+                img.thumbnail((_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=80, optimize=True)
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/jpeg;base64,{encoded}"
+    except Exception:
+        return fallback
+
+
 def analyze_images(images: list[str]) -> dict:
-    """用 LangGraph Agent（含 DB 工具）分析照片，回傳類別與描述。"""
+    """直接呼叫多模態 LLM（關閉思考模式、不走 ReAct 工具迴圈）分析照片。"""
+    # 先從原圖擷取 EXIF GPS，縮圖後 EXIF 會移除。
     location = extract_image_location(images)
     categories = list_categories()
     cat_hint = ", ".join(
@@ -51,18 +79,21 @@ def analyze_images(images: list[str]) -> dict:
             ),
         },
         *[
-            {"type": "image_url", "image_url": f"data:image/png;base64,{image}"}
-            if not image.startswith("data:")
-            else {"type": "image_url", "image_url": image}
+            {"type": "image_url", "image_url": _prepare_image_data_url(image)}
             for image in images
         ],
     ]
 
-    app = build_vision_agent()
-    config = {"configurable": {"thread_id": f"analyze_{uuid.uuid4().hex}"}}
-    result = app.invoke({"messages": [{"role": "user", "content": content}]}, config=config)
+    llm = build_llm(reasoning=False)
+    response = llm.invoke([HumanMessage(content=content)])
 
-    raw = result["messages"][-1].content or ""
+    raw = response.content or ""
+    if isinstance(raw, list):
+        raw = "".join(
+            block.get("text", "")
+            for block in raw
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
     parsed = _extract_json(str(raw))
     if not parsed:
         return {

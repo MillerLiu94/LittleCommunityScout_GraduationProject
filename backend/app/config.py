@@ -29,6 +29,8 @@ DATABASE_URL = os.getenv("DATABASE_URL", "")
 READONLY_DATABASE_URL = os.getenv("READONLY_DATABASE_URL", "")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+# 預設關閉 Qwen3 等推理模型的思考模式（<think>），大幅降低回覆延遲。
+OLLAMA_REASONING = _env_bool("OLLAMA_REASONING", "false")
 TRANSCRIPTION_API_URL = os.getenv("TRANSCRIPTION_API_URL", "")
 
 GCS_BUCKET_NAME = os.getenv("GCS_BUCKET_NAME", "")

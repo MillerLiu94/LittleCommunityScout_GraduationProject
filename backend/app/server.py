@@ -1,4 +1,5 @@
 import json
+import re
 import secrets
 import time
 import uuid
@@ -21,7 +22,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.sessions import SessionMiddleware
 
-from app.agent.state import DB_EXPERT, MEMBERS, RESEARCHER
+from app.agent.state import TOOL_STATUS
 from app.analyze import analyze_images, list_categories
 from app.agent.graph import build_agent
 from app.auth import (
@@ -159,48 +160,46 @@ class ChatRequest(BaseModel):
 
 
 _chat_agent = None
+_MAX_HISTORY_MESSAGES = 12
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
 def _get_chat_agent():
-    """共用同一個 Agent（MemorySaver 保留在程序中），聊天才有跨輪記憶。"""
+    """共用同一個單一 Agent（MemorySaver 保留在程序中），聊天才有跨輪記憶。"""
     global _chat_agent
     if _chat_agent is None:
         _chat_agent = build_agent()
     return _chat_agent
 
 
-def _last_ai_text(messages) -> str:
-    for m in reversed(messages):
-        if getattr(m, "type", "") != "ai":
-            continue
-        content = m.content
-        if isinstance(content, list):
-            return "".join(
-                b.get("text", "") for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ).strip()
-        return str(content or "").strip()
-    return ""
+def _extract_chunk_text(content) -> str:
+    if isinstance(content, list):
+        return "".join(
+            b.get("text", "") for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    return str(content or "")
+
+
+def _clean_ai_text(content) -> str:
+    return _THINK_RE.sub("", _extract_chunk_text(content)).strip()
 
 
 def _turn_reply(messages) -> str:
-    """本輪 supervisor 可能派了多位專家，把他們的回報依序合併成一段回覆。"""
-    reports: list[str] = []
+    """取出本輪最後一則有效 AI 回覆（只看最後一則使用者訊息之後）。"""
     for m in reversed(messages):
         if getattr(m, "type", "") == "human":
             break
-        if getattr(m, "type", "") == "ai" and getattr(m, "name", None):
-            text = str(m.content or "").strip()
-            if text:
-                reports.append(text)
-    reports.reverse()
-    if not reports:
-        return _last_ai_text(messages)
-    return "\n\n---\n\n".join(reports)
+        if getattr(m, "type", "") != "ai":
+            continue
+        text = _clean_ai_text(m.content)
+        if text:
+            return text
+    return ""
 
 
 def _chat_history(req: ChatRequest) -> list:
-    """把前端送來的 messages 轉成 LangChain 訊息；沒有歷史時就是單題。"""
+    """把前端送來的 messages 轉成 LangChain 訊息，並裁剪過長歷史以維持速度。"""
     text = req.message.strip()
     history = []
     for item in req.messages or []:
@@ -219,6 +218,8 @@ def _chat_history(req: ChatRequest) -> list:
         or history[-1].content.strip() != text
     ):
         history.append(HumanMessage(content=text))
+    if len(history) > _MAX_HISTORY_MESSAGES:
+        history = history[-_MAX_HISTORY_MESSAGES:]
     return history
 
 
@@ -230,7 +231,7 @@ def _chat_config(req: ChatRequest) -> dict:
         thread_id = f"web_{uuid.uuid4().hex}"
     else:
         thread_id = "web_session_01"
-    return {"configurable": {"thread_id": thread_id}}
+    return {"configurable": {"thread_id": thread_id}, "recursion_limit": 8}
 
 
 def current_user(request: Request) -> dict:
@@ -349,11 +350,6 @@ def auth_logout(request: Request):
     return {"ok": True}
 
 
-# 專家節點開始跑之前就先把進度講出來，不用等整段回覆生成完。
-_EXPERT_STATUS = {
-    DB_EXPERT: "正在查資料庫…",
-    RESEARCHER: "正在搜尋外部資料…",
-}
 # 串流幀的最短間隔：一個中文字一個 SSE 事件太碎，前端重繪也划不來。
 _STREAM_FLUSH_SECONDS = 0.08
 
@@ -431,13 +427,7 @@ def chat(req: ChatRequest):
 
 @app.post("/api/chat/stream")
 def chat_stream(req: ChatRequest):
-    """跟 /api/chat 同一個 Agent，但用 SSE 送「進度 + 正文 token」。
-
-    Supervisor 一次問題會呼叫模型多次（路由 → 專家 → 路由），整段跑完要十幾秒；
-    光有進度事件不夠，因為最慢的一段（生答案的十幾秒）完全包在一個節點裡面。
-    這裡同時送兩種事件：status（節點邊界）與 delta（專家正文逐字），
-    token 由 app/agent/graph.py 的專家節點用 stream() 取，再用自訂事件往外轉。
-    """
+    """單一 ReAct Agent 串流對話：以 SSE 即時送出工具狀態與逐字正文。"""
     message = req.message.strip()
     if not message:
         raise HTTPException(status_code=400, detail="請輸入訊息。")
@@ -448,44 +438,54 @@ def chat_stream(req: ChatRequest):
 
     def events():
         yield _sse("status", text="正在思考…")
-        # token 一個中文字一個事件太碎，累積到一定長度或一定時間再送一幀。
+        # token 一個中文字一個事件太碎，累積到一定時間再送一幀。
         pending, last_flush = "", time.monotonic()
+        last_status = "正在思考…"
+        final_messages = []
         try:
             for mode, item in agent.stream(
                 chat_input,
                 config=config,
-                stream_mode=["updates", "custom"],
+                stream_mode=["messages", "values"],
             ):
-                now = time.monotonic()
-                if mode == "custom":
-                    if item.get("status"):
-                        if pending:                      # 順序不能顛倒，先把已累積的字送出去
-                            yield _sse("delta", expert="", text=pending)
-                            pending, last_flush = "", now
-                        yield _sse("status", text=item["status"])
-                    elif item.get("reset"):
-                        yield _sse("reset", expert=item.get("expert", ""))
-                    elif item.get("text"):
-                        pending += item["text"]
-                    if not pending or now - last_flush < _STREAM_FLUSH_SECONDS:
-                        continue
-                    yield _sse("delta", expert=item.get("expert", ""), text=pending)
-                    pending, last_flush = "", now
+                if mode == "values":
+                    final_messages = (item or {}).get("messages", [])
                     continue
-                for node, patch in (item or {}).items():
-                    if node == "supervisor":
-                        upcoming = (patch or {}).get("next")
-                        if upcoming in _EXPERT_STATUS:
-                            yield _sse("status", text=_EXPERT_STATUS[upcoming])
-                    elif node in MEMBERS:
-                        yield _sse("status", text="正在整理回覆…")
+                chunk, meta = item
+                where = (meta or {}).get("langgraph_node")
+                if where == "tools":
+                    continue
+                tool_chunks = getattr(chunk, "tool_call_chunks", None) or getattr(
+                    chunk, "tool_calls", None
+                )
+                if tool_chunks:
+                    for tc in tool_chunks:
+                        name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+                        status_text = TOOL_STATUS.get(name or "")
+                        if status_text and status_text != last_status:
+                            if pending:
+                                yield _sse("delta", text=pending)
+                                pending, last_flush = "", time.monotonic()
+                            last_status = status_text
+                            yield _sse("status", text=status_text)
+                    continue
+                if where != "agent":
+                    continue
+                text = _extract_chunk_text(getattr(chunk, "content", ""))
+                if not text:
+                    continue
+                pending += text
+                now = time.monotonic()
+                if now - last_flush < _STREAM_FLUSH_SECONDS:
+                    continue
+                yield _sse("delta", text=pending)
+                pending, last_flush = "", now
             if pending:
-                yield _sse("delta", expert="", text=pending)
-            messages = agent.get_state(config).values.get("messages", [])
-            reply = _turn_reply(messages)
+                yield _sse("delta", text=pending)
+            reply = _turn_reply(final_messages)
         except Exception as e:
             if pending:
-                yield _sse("delta", expert="", text=pending)
+                yield _sse("delta", text=pending)
             yield _sse("error", message=f"AI 回覆失敗: {e}")
             return
         if not reply:
