@@ -33,7 +33,7 @@
 | GET | `/api/places/reverse?lat=&lng=` | 座標反查地址（Google Geocoding API） | GPS／地圖位置確認 |
 | POST | `/api/chat` | 社區小尖兵 AI 聊天（Supervisor 多智能體，與 `main.py` 同一個 Agent） | — |
 | POST | `/api/chat/stream` | 同上，但以 SSE 逐步送進度事件 | 右下角浮動對話框 |
-| GET | `/api/runtime-config.js` | 提供新前端（LCS_project）執行期設定 | 所有頁面載入時 |
+| GET | `/api/runtime-config.js` | 提供新前端（frontend）執行期設定 | 所有頁面載入時 |
 | POST | `/api/transcribe` | 瀏覽器錄音轉文字（proxy 到語音模型） | 申報回顧頁麥克風按鈕 |
 
 登入改用 LINE Login OAuth。`/api/auth/line/login` 會以瀏覽器導向 LINE；callback 成功後由後端建立 HttpOnly session cookie，再導回前端登入頁。`POST /api/cases`、`GET /api/cases`、`POST /api/uploads` 需要有效的登入 session，未登入會回 `401`。
@@ -299,7 +299,7 @@ curl -k -b cookies.txt 'https://cachyos-x8664.tail3babf5.ts.net/api/cases?limit=
 
 ## 5.5 GET /api/runtime-config.js
 
-新前端（`LCS_project/`）在每個頁面載入 `api/runtime-config.js`。由後端同源服務時，這個端點會動態產生該檔，前端不需要修改程式碼，也不必執行原本的 PowerShell 產生腳本。
+新前端（`frontend/`）在每個頁面載入 `api/runtime-config.js`。由後端同源服務時，這個端點會動態產生該檔，前端不需要修改程式碼，也不必執行原本的 PowerShell 產生腳本。
 
 - **後端**：`app/server.py:runtime_config()`
 - **回傳**：`application/javascript`
@@ -351,10 +351,10 @@ curl -k https://cachyos-x8664.tail3babf5.ts.net/api/runtime-config.js
 ### GET /api/auth/line/callback
 
 - LINE 導回後驗證 `state`、交換 token、取得 LINE profile。
-- 以 `users.line_user_id` 對應使用者；第一次登入會建立 resident 帳號。
+- 以 LINE userId 直接對應 `users.account`；第一次登入會建立 resident 帳號。
 - 成功：`302` 導回 `FRONTEND_BASE_URL + LINE_LOGIN_SUCCESS_PATH`，並附上實際 `role`。
 - 失敗：`302` 導回 `LINE_LOGIN_FAILURE_PATH`，附上 `reason`。
-- `is_suspended=true` 或選 staff 但 `is_staff=false` 會拒絕登入。
+- 選 staff 但 `is_staff=false` 會拒絕登入。
 
 ### GET /api/auth/me
 
@@ -365,7 +365,7 @@ curl -k https://cachyos-x8664.tail3babf5.ts.net/api/runtime-config.js
 
 - 清除 session cookie，回 `200 { "ok": true }`。
 
-> 工作人員必須在 `users` 表預先設為 `is_staff=true`，並可選擇先把該帳號的 `line_user_id` 綁到本人的 LINE userId。`role=staff` 只是前端選項，不是授權依據。
+> 工作人員必須在 `users` 表預先將對應 LINE userId 的 `account` 設為 `is_staff=true`。`role=staff` 只是前端選項，不是授權依據。
 >
 > 請用 HTTPS 網址（例如 Tailscale 的 `https://cachyos-x8664.tail3babf5.ts.net`）登入；直接開 `http://127.0.0.1:8000` 時 `Secure` cookie 不會保存，callback 會失敗。LINE Developers Console 的 Callback URL 必須與 `LINE_LOGIN_REDIRECT_URI` 完全一致。
 
@@ -375,19 +375,16 @@ curl -k https://cachyos-x8664.tail3babf5.ts.net/api/runtime-config.js
 
 社區小尖兵 AI 聊天。就是 `main.py` 的那個 LangGraph Agent，搬到網頁上。同一個 `thread_id` 的多輪問題會串接對話記憶（存在伺服器程序中）。
 
-架構是 **Supervisor 多智能體**（`app/agent/graph.py`）：`supervisor` 節點不動手查資料，只決定要喚醒哪位專家；專家做完回報，`supervisor` 再決定下一步，全部完成才 `FINISH` 結束。
+架構是 **單一 ReAct Agent**（`app/agent/graph.py`），預設關閉推理思考模式（`OLLAMA_REASONING=false`），由同一個助理依問題直接回覆或按需呼叫工具：
 
-| 節點 | 工具 | 負責 |
-|------|------|------|
-| `supervisor` | 無 | 只做路由，輸出 `plan`（本輪需要哪些專家）與 `next`（下一位） |
-| `DB_Expert` | `query_community_database` | 以唯讀連線查 `cases` / `categories`（沒有 `users` 權限） |
-| `Researcher` | `tavily_tool` | Tavily 聯網搜尋外部即時資訊 |
+| 工具 | 負責 |
+|------|------|
+| `query_community_database` | 以唯讀連線查 `cases` / `categories`（沒有 `users` 權限） |
+| `tavily_search` | Tavily 聯網搜尋外部即時資訊 |
 
-> `DB_Expert` 與 `build_vision_agent()` 的資料庫工具使用 `READONLY_DATABASE_URL`（`readonly_user`），並在連線層強制 `default_transaction_read_only=on`、`statement_timeout`；未設定 `READONLY_DATABASE_URL` 時工具會停用，不會回退到可寫入的 `DATABASE_URL`。
+> 資料庫工具使用 `READONLY_DATABASE_URL`（`readonly_user`），並在連線層強制 `default_transaction_read_only=on`、`statement_timeout`；未設定 `READONLY_DATABASE_URL` 時工具會停用，不會回退到可寫入的 `DATABASE_URL`。
 
-路由規則：派工清單由程式端排隊（`plan` 內還沒回報的專家依序執行），單輪最多派 4 次防迴圈；一輪最多回報 2 位專家。
-回覆內容是本輪所有專家回報的合併（多位專家以 `---` 分隔）。
-`/api/ai-analyze` 的照片辨識走另一條路徑 `build_vision_agent()`（單一 react agent，會看到圖片），不經過 supervisor。
+`/api/ai-analyze` 的照片辨識直接呼叫多模態 LLM（關閉思考模式並先將圖片縮至長邊 1024px 內），不經過 ReAct 工具迴圈。
 
 - **網頁對應**：右下角浮動「AI」按鈕 → `sendChat()`
 - **後端**：`app/server.py`（網頁聊天實際走的是 `POST /api/chat/stream`，見第 7 節）
@@ -700,7 +697,7 @@ curl -k -X POST https://cachyos-x8664.tail3babf5.ts.net/api/transcribe   -F "fil
 
 | Path | 說明 |
 |------|------|
-| `GET /` | 回傳 `LCS_project/index.html`；找不到前端時回 `404` |
+| `GET /` | 回傳 `frontend/index.html`；找不到前端時回 `404` |
 | `GET /uploads/{object_path}` | `STORAGE_BACKEND=local` 時，回傳上傳的圖片本體 |
 | `https://storage.googleapis.com/my-report-image/{object_path}` | `STORAGE_BACKEND=gcs` 時的圖片公開網址 |
 

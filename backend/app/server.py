@@ -1,4 +1,5 @@
 import json
+import re
 import secrets
 import time
 import uuid
@@ -21,7 +22,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.sessions import SessionMiddleware
 
-from app.agent.state import DB_EXPERT, MEMBERS, RESEARCHER
+from app.agent.state import TOOL_STATUS
 from app.analyze import analyze_images, list_categories
 from app.agent.graph import build_agent
 from app.auth import (
@@ -64,9 +65,9 @@ from app.welfare import WelfareSearchError, search_welfare
 from app.weather import WeatherProviderError, get_weather
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-# 新前端是 monorepo 根目錄的 LCS_project/。有 build 過的 dist 就優先服務，
+# 新前端是 monorepo 根目錄的 frontend/。有 build 過的 dist 就優先服務，
 # 否則直接服務原始靜態檔（這個前端是原生 HTML/CSS/JS，不需要建置也能跑）。
-FRONTEND_DIR = BASE_DIR.parent / "LCS_project"
+FRONTEND_DIR = BASE_DIR.parent / "frontend"
 FRONTEND_DIST = FRONTEND_DIR / "dist"
 FRONTEND_INDEX = "index.html"
 
@@ -159,48 +160,46 @@ class ChatRequest(BaseModel):
 
 
 _chat_agent = None
+_MAX_HISTORY_MESSAGES = 12
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
 def _get_chat_agent():
-    """共用同一個 Agent（MemorySaver 保留在程序中），聊天才有跨輪記憶。"""
+    """共用同一個單一 Agent（MemorySaver 保留在程序中），聊天才有跨輪記憶。"""
     global _chat_agent
     if _chat_agent is None:
         _chat_agent = build_agent()
     return _chat_agent
 
 
-def _last_ai_text(messages) -> str:
-    for m in reversed(messages):
-        if getattr(m, "type", "") != "ai":
-            continue
-        content = m.content
-        if isinstance(content, list):
-            return "".join(
-                b.get("text", "") for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ).strip()
-        return str(content or "").strip()
-    return ""
+def _extract_chunk_text(content) -> str:
+    if isinstance(content, list):
+        return "".join(
+            b.get("text", "") for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    return str(content or "")
+
+
+def _clean_ai_text(content) -> str:
+    return _THINK_RE.sub("", _extract_chunk_text(content)).strip()
 
 
 def _turn_reply(messages) -> str:
-    """本輪 supervisor 可能派了多位專家，把他們的回報依序合併成一段回覆。"""
-    reports: list[str] = []
+    """取出本輪最後一則有效 AI 回覆（只看最後一則使用者訊息之後）。"""
     for m in reversed(messages):
         if getattr(m, "type", "") == "human":
             break
-        if getattr(m, "type", "") == "ai" and getattr(m, "name", None):
-            text = str(m.content or "").strip()
-            if text:
-                reports.append(text)
-    reports.reverse()
-    if not reports:
-        return _last_ai_text(messages)
-    return "\n\n---\n\n".join(reports)
+        if getattr(m, "type", "") != "ai":
+            continue
+        text = _clean_ai_text(m.content)
+        if text:
+            return text
+    return ""
 
 
 def _chat_history(req: ChatRequest) -> list:
-    """把前端送來的 messages 轉成 LangChain 訊息；沒有歷史時就是單題。"""
+    """把前端送來的 messages 轉成 LangChain 訊息，並裁剪過長歷史以維持速度。"""
     text = req.message.strip()
     history = []
     for item in req.messages or []:
@@ -219,6 +218,8 @@ def _chat_history(req: ChatRequest) -> list:
         or history[-1].content.strip() != text
     ):
         history.append(HumanMessage(content=text))
+    if len(history) > _MAX_HISTORY_MESSAGES:
+        history = history[-_MAX_HISTORY_MESSAGES:]
     return history
 
 
@@ -230,7 +231,7 @@ def _chat_config(req: ChatRequest) -> dict:
         thread_id = f"web_{uuid.uuid4().hex}"
     else:
         thread_id = "web_session_01"
-    return {"configurable": {"thread_id": thread_id}}
+    return {"configurable": {"thread_id": thread_id}, "recursion_limit": 8}
 
 
 def current_user(request: Request) -> dict:
@@ -241,7 +242,7 @@ def current_user(request: Request) -> dict:
         user = get_user_by_account(str(account))
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="登入驗證暫時無法使用。") from exc
-    if user is None or user.is_suspended:
+    if user is None:
         request.session.clear()
         raise HTTPException(status_code=401, detail="登入已失效，請重新登入。")
     role = resolve_session_role(request.session.get("role"), user.is_staff)
@@ -250,7 +251,6 @@ def current_user(request: Request) -> dict:
         "name": user.name,
         "role": role,
         "is_staff": user.is_staff,
-        "is_suspended": user.is_suspended,
     }
 
 
@@ -322,8 +322,6 @@ def line_callback(
         print(f"[auth] LINE 登入失敗: {type(exc).__name__}", flush=True)
         return RedirectResponse(failure_redirect("line_error"), status_code=302)
 
-    if user.is_suspended:
-        return RedirectResponse(failure_redirect("suspended"), status_code=302)
     if requested_role == "staff" and not user.is_staff:
         return RedirectResponse(failure_redirect("not_staff"), status_code=302)
 
@@ -332,7 +330,6 @@ def line_callback(
     request.session["account"] = user.account
     request.session["name"] = user.name
     request.session["role"] = session_role
-    request.session["line_user_id"] = str(profile["userId"])
     request.session["authenticated_at"] = int(time.time())
     return RedirectResponse(success_redirect(session_role), status_code=302)
 
@@ -353,11 +350,6 @@ def auth_logout(request: Request):
     return {"ok": True}
 
 
-# 專家節點開始跑之前就先把進度講出來，不用等整段回覆生成完。
-_EXPERT_STATUS = {
-    DB_EXPERT: "正在查資料庫…",
-    RESEARCHER: "正在搜尋外部資料…",
-}
 # 串流幀的最短間隔：一個中文字一個 SSE 事件太碎，前端重繪也划不來。
 _STREAM_FLUSH_SECONDS = 0.08
 
@@ -370,7 +362,7 @@ def _sse(event: str, **data) -> str:
 def runtime_config():
     """提供新前端 api/runtime-config.js 的內容。
 
-    LCS_project 原本靠 PowerShell 腳本產生這個檔；由後端同源服務時直接動態回傳，
+    frontend 原本靠 PowerShell 腳本產生這個檔；由後端同源服務時直接動態回傳，
     前端不需要改程式碼，也不需要另外執行腳本。
     """
     config = {
@@ -435,13 +427,7 @@ def chat(req: ChatRequest):
 
 @app.post("/api/chat/stream")
 def chat_stream(req: ChatRequest):
-    """跟 /api/chat 同一個 Agent，但用 SSE 送「進度 + 正文 token」。
-
-    Supervisor 一次問題會呼叫模型多次（路由 → 專家 → 路由），整段跑完要十幾秒；
-    光有進度事件不夠，因為最慢的一段（生答案的十幾秒）完全包在一個節點裡面。
-    這裡同時送兩種事件：status（節點邊界）與 delta（專家正文逐字），
-    token 由 app/agent/graph.py 的專家節點用 stream() 取，再用自訂事件往外轉。
-    """
+    """單一 ReAct Agent 串流對話：以 SSE 即時送出工具狀態與逐字正文。"""
     message = req.message.strip()
     if not message:
         raise HTTPException(status_code=400, detail="請輸入訊息。")
@@ -452,44 +438,54 @@ def chat_stream(req: ChatRequest):
 
     def events():
         yield _sse("status", text="正在思考…")
-        # token 一個中文字一個事件太碎，累積到一定長度或一定時間再送一幀。
+        # token 一個中文字一個事件太碎，累積到一定時間再送一幀。
         pending, last_flush = "", time.monotonic()
+        last_status = "正在思考…"
+        final_messages = []
         try:
             for mode, item in agent.stream(
                 chat_input,
                 config=config,
-                stream_mode=["updates", "custom"],
+                stream_mode=["messages", "values"],
             ):
-                now = time.monotonic()
-                if mode == "custom":
-                    if item.get("status"):
-                        if pending:                      # 順序不能顛倒，先把已累積的字送出去
-                            yield _sse("delta", expert="", text=pending)
-                            pending, last_flush = "", now
-                        yield _sse("status", text=item["status"])
-                    elif item.get("reset"):
-                        yield _sse("reset", expert=item.get("expert", ""))
-                    elif item.get("text"):
-                        pending += item["text"]
-                    if not pending or now - last_flush < _STREAM_FLUSH_SECONDS:
-                        continue
-                    yield _sse("delta", expert=item.get("expert", ""), text=pending)
-                    pending, last_flush = "", now
+                if mode == "values":
+                    final_messages = (item or {}).get("messages", [])
                     continue
-                for node, patch in (item or {}).items():
-                    if node == "supervisor":
-                        upcoming = (patch or {}).get("next")
-                        if upcoming in _EXPERT_STATUS:
-                            yield _sse("status", text=_EXPERT_STATUS[upcoming])
-                    elif node in MEMBERS:
-                        yield _sse("status", text="正在整理回覆…")
+                chunk, meta = item
+                where = (meta or {}).get("langgraph_node")
+                if where == "tools":
+                    continue
+                tool_chunks = getattr(chunk, "tool_call_chunks", None) or getattr(
+                    chunk, "tool_calls", None
+                )
+                if tool_chunks:
+                    for tc in tool_chunks:
+                        name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+                        status_text = TOOL_STATUS.get(name or "")
+                        if status_text and status_text != last_status:
+                            if pending:
+                                yield _sse("delta", text=pending)
+                                pending, last_flush = "", time.monotonic()
+                            last_status = status_text
+                            yield _sse("status", text=status_text)
+                    continue
+                if where != "agent":
+                    continue
+                text = _extract_chunk_text(getattr(chunk, "content", ""))
+                if not text:
+                    continue
+                pending += text
+                now = time.monotonic()
+                if now - last_flush < _STREAM_FLUSH_SECONDS:
+                    continue
+                yield _sse("delta", text=pending)
+                pending, last_flush = "", now
             if pending:
-                yield _sse("delta", expert="", text=pending)
-            messages = agent.get_state(config).values.get("messages", [])
-            reply = _turn_reply(messages)
+                yield _sse("delta", text=pending)
+            reply = _turn_reply(final_messages)
         except Exception as e:
             if pending:
-                yield _sse("delta", expert="", text=pending)
+                yield _sse("delta", text=pending)
             yield _sse("error", message=f"AI 回覆失敗: {e}")
             return
         if not reply:
@@ -699,12 +695,12 @@ app.mount("/uploads", StaticFiles(directory=LOCAL_UPLOAD_DIR), name="uploads")
 
 @app.get("/")
 def index():
-    """根路徑直接服務 LCS_project 新前端。"""
+    """根路徑直接服務 frontend 新前端。"""
     root = _frontend_root()
     if root is not None:
         return FileResponse(root / FRONTEND_INDEX)
     return JSONResponse(
-        {"detail": "前端尚未設定：找不到 LCS_project/index.html。"},
+        {"detail": "前端尚未設定：找不到 frontend/index.html。"},
         status_code=404,
     )
 
@@ -714,10 +710,10 @@ def spa_fallback(full_path: str):
     """前端路由 fallback：認得的靜態檔直接回，其餘回 index.html。
 
     註冊在所有 route / mount 之後（/api、/uploads），才不會蓋掉後端路由。
-    LCS_project 不在時回 404，後端仍可單獨啟動。
+    frontend 不在時回 404，後端仍可單獨啟動。
     """
     if full_path == "api" or full_path.startswith("api/"):
-        # LCS_project 的 api/community-api.js 等前端檔案也掛在 /api 底下；
+        # frontend 的 api/community-api.js 等前端檔案也掛在 /api 底下；
         # 先讓實際存在的靜態檔通過，其餘才當成不存在的 API。
         shared = _frontend_file(full_path)
         if shared is not None:
@@ -726,7 +722,7 @@ def spa_fallback(full_path: str):
     root = _frontend_root()
     if root is None:
         return JSONResponse(
-            {"detail": "前端尚未設定：找不到 LCS_project/index.html。"},
+            {"detail": "前端尚未設定：找不到 frontend/index.html。"},
             status_code=404,
         )
 
